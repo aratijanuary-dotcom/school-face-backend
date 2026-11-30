@@ -1,6 +1,7 @@
 import os
 import gc
 import glob
+import asyncio
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -18,6 +19,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# บังคับประมวลผลทีละ 1 คิว ป้องกัน RAM 512MB ทะลุเวลาคนกดค้นหาพร้อมกัน
+search_semaphore = asyncio.Semaphore(1)
 
 SUPABASE_URL = "https://xxngxkpsrkstnahtmghr.supabase.co"
 SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh4bmd4a3BzcmtzdG5haHRtZ2hyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU1ODEwNDQsImV4cCI6MjExMTE1NzA0NH0.kK4K_H3rSgZOEs_ErRKFcKGTqc0Td2zvdeVCgjTjT6U"
@@ -41,8 +45,8 @@ detector.prepare(ctx_id=-1, input_size=(320, 320))
 
 def get_face_embedding(img):
     h, w = img.shape[:2]
-    if max(h, w) > 640:
-        scale = 640.0 / max(h, w)
+    if max(h, w) > 512:
+        scale = 512.0 / max(h, w)
         img = cv2.resize(img, (int(w * scale), int(h * scale)))
 
     bboxes, kpss = detector.detect(img, max_num=1, metric="default")
@@ -73,47 +77,55 @@ def home():
 
 @app.post("/search")
 async def search_face(file: UploadFile = File(...), event_name: str = Form(...)):
-    contents = await file.read()
-    nparr = np.frombuffer(contents, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    del contents, nparr
-    if img is None:
-        return {"error": "ไม่สามารถอ่านไฟล์รูปภาพได้"}
+    async with search_semaphore:
+        contents = await file.read()
+        if len(contents) > 5 * 1024 * 1024:
+            del contents
+            gc.collect()
+            return {"error": "ไฟล์รูปภาพมีขนาดใหญ่เกินไป (จำกัดไม่เกิน 5 MB)"}
 
-    query_emb = get_face_embedding(img)
-    if query_emb is None:
-        return {"error": "ไม่พบใบหน้าในรูปที่คุณอัปโหลด กรุณาใช้รูปหน้าตรงที่ชัดเจน"}
+        nparr = np.frombuffer(contents, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        del contents, nparr
+        if img is None:
+            return {"error": "ไม่สามารถอ่านไฟล์รูปภาพได้"}
 
-    res = supabase.rpc("match_faces", {
-        "query_embedding": query_emb,
-        "match_threshold": 0.40,
-        "match_count": 100,
-        "filter_event": event_name
-    }).execute()
+        query_emb = get_face_embedding(img)
+        del img
+        gc.collect()
 
-    matches = []
-    seen_files = set()
-    for row in (res.data or []):
-        fid = row["drive_file_id"]
-        if fid in seen_files:
-            continue
-        seen_files.add(fid)
-        matches.append({
-            "file_id": fid,
-            "event_name": row["event_name"],
-            "similarity": round(row["similarity"] * 100, 1),
-            "thumb_url": f"https://lh3.googleusercontent.com/d/{fid}=w600",
-            "download_url": f"https://drive.google.com/uc?export=download&id={fid}"
-        })
+        if query_emb is None:
+            return {"error": "ไม่พบใบหน้าในรูปที่คุณอัปโหลด กรุณาใช้รูปหน้าตรงที่ชัดเจน"}
 
-    # บันทึกสถิติการค้นหาลงฐานข้อมูล
-    try:
-        supabase.table("search_logs").insert({
-            "event_name": event_name,
-            "matches_count": len(matches)
+        res = supabase.rpc("match_faces", {
+            "query_embedding": query_emb,
+            "match_threshold": 0.40,
+            "match_count": 100,
+            "filter_event": event_name
         }).execute()
-    except Exception:
-        pass
 
-    gc.collect()
-    return {"matches": matches}
+        matches = []
+        seen_files = set()
+        for row in (res.data or []):
+            fid = row["drive_file_id"]
+            if fid in seen_files:
+                continue
+            seen_files.add(fid)
+            matches.append({
+                "file_id": fid,
+                "event_name": row["event_name"],
+                "similarity": round(row["similarity"] * 100, 1),
+                "thumb_url": f"https://lh3.googleusercontent.com/d/{fid}=w600",
+                "download_url": f"https://drive.google.com/uc?export=download&id={fid}"
+            })
+
+        try:
+            supabase.table("search_logs").insert({
+                "event_name": event_name,
+                "matches_count": len(matches)
+            }).execute()
+        except Exception:
+            pass
+
+        gc.collect()
+        return {"matches": matches}
